@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-02T02:26:35.605Z",
+  "updatedAt": "2026-12-04T20:49:40.920Z",
   "upstream": "https://opencode.ai/inference/v1",
   "models": [
     "mimo-v2.6-flash-free",
@@ -10,6 +10,7 @@
     "flint-40b-free",
     "iceman-free",
     "hy4-flash-free",
-    "seaglass-alpha-free"
+    "seaglass-alpha-free",
+    "subq-savant-1.4-free"
   ]
 }
