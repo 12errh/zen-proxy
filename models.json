@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-08T18:23:43.328Z",
+  "updatedAt": "2026-12-10T02:59:39.067Z",
   "upstream": "https://opencode.ai/inference/v1",
   "models": [
     "mimo-v2.6-flash-free",
@@ -7,11 +7,11 @@
     "nemotron-3.5-lightning-free",
     "deepseek-v4.1-flash-free",
     "nemotron-3.5-super-vl-free",
-    "flint-40b-free",
     "iceman-free",
     "hy4-flash-free",
     "seaglass-alpha-free",
     "subq-savant-1.4-free",
-    "muse-ember-1.1-free"
+    "muse-ember-1.1-free",
+    "flint-v1.1-free"
   ]
 }
