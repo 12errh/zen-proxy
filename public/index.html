@@ -537,7 +537,8 @@ async function refreshStatus() {
     $("ovUpstream").title = st.upstream
     $("ovUpstream").dataset.host = new URL(st.upstream).host || st.upstream
     $("ovUa").textContent = "UA: " + st.ua
-    $("ovUa").title = st.uaAutoVersion && st.uaAutoVersion !== (st.ua.split("/")[1] || "") ? "latest opencode: " + st.uaAutoVersion : ""
+    const shownUaVersion = /^opencode\/latest\/([^/]+)\//.exec(st.ua || "")?.[1] || ""
+    $("ovUa").title = st.uaAutoVersion && st.uaAutoVersion !== shownUaVersion ? "latest opencode: " + st.uaAutoVersion : ""
     $("ovUptime").textContent = fmtUp(st.uptime)
     $("ovTotal").textContent = st.requests.total
     $("ovErr").textContent = st.requests.errors + " errors"

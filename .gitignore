@@ -1,6 +1,8 @@
 node_modules/
 .mimocode/
 zen-proxy.json
+# auto-captured OpenCode harness artifacts cached per install
+.zen-proxy-cache/
 # local publish mirror of this repo; never commit or install from it
 zen-proxy/
 *.log

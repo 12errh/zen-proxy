@@ -14,6 +14,10 @@ const isWindows = process.platform === "win32"
 // Must be set before importing the module (CONFIG_PATH is computed at load).
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zen-proxy-test-"))
 process.env.ZEN_PROXY_CONFIG = path.join(tmpDir, "zen-proxy.json")
+// Keep version detection deterministic: tests exercise the registry path, not
+// whatever opencode binary happens to be installed on the machine.
+process.env.ZEN_OPENCODE_BIN = path.join(tmpDir, "no-opencode")
+delete process.env.OPENCODE_BIN
 delete process.env.PORT
 delete process.env.HOST
 delete process.env.ZEN_URL
@@ -269,7 +273,9 @@ describe("ip handling", () => {
   test("zenHeaders sends x-real-ip for public IPs, omits for loopback", () => {
     const pub = zp.zenHeaders(mockReq({ remoteAddress: "8.8.8.8" }), "Bearer public")
     assert.equal(pub["x-real-ip"], "8.8.8.8")
-    assert.equal(pub["user-agent"], zp.config.ua)
+    assert.equal(pub["user-agent"], zp.currentUa())
+    assert.match(pub["user-agent"], /^opencode\/latest\/\d+\.\d+\.\d+\/cli$/)
+    assert.equal(pub.accept, "*/*", "the CLI sends accept: */*")
     const loop = zp.zenHeaders(mockReq({ remoteAddress: "127.0.0.1" }), "Bearer public")
     assert.equal(loop["x-real-ip"], undefined)
   })
@@ -338,6 +344,28 @@ describe("session injection", () => {
     assert.ok(h["x-opencode-session"], "x-opencode-session present")
     assert.ok(h["x-opencode-session-id"], "x-opencode-session-id present")
     assert.equal(h["x-opencode-session"], h["x-opencode-session-id"], "both headers carry one id")
+  })
+
+  test("the full OpenCode v2.6.4 wire header set is present", () => {
+    const h = zp.zenHeaders(mockReq({ remoteAddress: "127.0.0.1" }), "Bearer public")
+    for (const name of [
+      "authorization",
+      "content-type",
+      "user-agent",
+      "accept",
+      "b3",
+      "traceparent",
+      "x-opencode-client",
+      "x-opencode-project",
+      "x-opencode-session",
+      "x-opencode-session-id",
+      "x-session-affinity",
+      "x-session-id",
+    ]) {
+      assert.ok(h[name], `${name} is sent`)
+    }
+    assert.equal(h.accept, "*/*")
+    assert.equal(h["x-opencode-client"], "cli")
   })
 
   test("a client-supplied session is mirrored into the second header", () => {
@@ -519,20 +547,25 @@ describe("effectiveDefault", () => {
 })
 
 describe("auto-UA tracking", () => {
-  test("refreshUA adopts a newer opencode version and persists it", async () => {
+  const REGISTRY = "registry.npmjs.org/@opencode%2Fcli/latest"
+
+  test("refreshUA adopts the latest @opencode/cli version and persists it", async () => {
     zp.saveConfig({ autoUA: true, ua: "opencode/1.18.30" })
-    globalThis.fetch = routeFetch([
-      ["registry.npmjs.org/opencode-ai/latest", jsonResponse({ version: "9.9.9" })],
-    ])
+    globalThis.fetch = routeFetch([[REGISTRY, jsonResponse({ version: "9.9.9" })]])
     await zp.refreshUA(true)
     assert.equal(zp.config.ua, "opencode/latest/9.9.9/cli", "UA must track the latest opencode version in the v2 CLI format")
   })
 
+  test("refreshUA also bumps a stale v2-style UA", async () => {
+    zp.saveConfig({ autoUA: true, ua: "opencode/latest/2.1.4/cli" })
+    globalThis.fetch = routeFetch([[REGISTRY, jsonResponse({ version: "9.9.9" })]])
+    await zp.refreshUA(true)
+    assert.equal(zp.config.ua, "opencode/latest/9.9.9/cli", "a frozen v2 literal is auto-managed too")
+  })
+
   test("refreshUA leaves custom User-Agents untouched", async () => {
     zp.saveConfig({ autoUA: true, ua: "my-agent/1.0" })
-    globalThis.fetch = routeFetch([
-      ["registry.npmjs.org/opencode-ai/latest", jsonResponse({ version: "9.9.9" })],
-    ])
+    globalThis.fetch = routeFetch([[REGISTRY, jsonResponse({ version: "9.9.9" })]])
     await zp.refreshUA(true)
     assert.equal(zp.config.ua, "my-agent/1.0", "custom UA must not be overwritten")
   })
@@ -544,6 +577,22 @@ describe("auto-UA tracking", () => {
     await zp.refreshUA(true)
     assert.equal(hit, false, "must not fetch when disabled")
     assert.equal(zp.config.ua, "opencode/1.18.30")
+  })
+
+  test("refreshUA falls back to the locally installed opencode version when offline", { skip: isWindows && "posix shell fixture" }, async () => {
+    const bin = path.join(tmpDir, "fake-opencode")
+    fs.writeFileSync(bin, "#!/bin/sh\necho 'opencode v7.8.9'\n", { mode: 0o755 })
+    const prev = process.env.ZEN_OPENCODE_BIN
+    process.env.ZEN_OPENCODE_BIN = bin
+    try {
+      zp.saveConfig({ autoUA: true, ua: "opencode/latest/2.1.4/cli" })
+      globalThis.fetch = async () => { throw new Error("offline") }
+      await zp.refreshUA(true)
+      assert.equal(zp.config.ua, "opencode/latest/7.8.9/cli")
+    } finally {
+      process.env.ZEN_OPENCODE_BIN = prev
+      fs.rmSync(bin, { force: true })
+    }
   })
 })
 
@@ -921,11 +970,13 @@ describe("auth visibility & key test", () => {
     const m = zp.config.fallbackModels[0]
     let sentAuth
     let sentBody
+    let sentHeaders
     globalThis.fetch = routeFetch([
       [
         "/chat/completions",
         (u, opts) => {
           sentAuth = opts.headers["authorization"]
+          sentHeaders = opts.headers
           sentBody = JSON.parse(opts.body)
           return jsonResponse({ model: "ok", choices: [] })
         },
@@ -936,6 +987,10 @@ describe("auth visibility & key test", () => {
     await zp.handleTest(req, res)
     assert.equal(res.state.status, 200)
     assert.equal(sentAuth, "Bearer sk-custom-zen-key")
+    assert.equal(sentHeaders.accept, "*/*")
+    assert.match(sentHeaders["user-agent"], /^opencode\/latest\/\d+\.\d+\.\d+\/cli$/)
+    assert.ok(sentHeaders.b3 && sentHeaders.traceparent, "test probe carries the CLI trace headers")
+    assert.equal(sentHeaders["x-opencode-client"], "cli")
     assert.equal(sentBody.stream, true, "probe streams like a real client")
     assert.ok(sentBody.tools?.length > 0, "probe carries opencode's tool manifest")
     assert.ok(
@@ -962,6 +1017,17 @@ describe("responses API translation", () => {
     zp.saveConfig({ responsesModels: ["brand-new-2*"] })
     assert.equal(zp.modelFormat("brand-new-2-flash"), "responses")
     assert.equal(zp.modelFormat("gpt-5.5"), "chat", "unknown patterns fall back to chat")
+  })
+
+  test("upstream /models metadata routes a model without a config pattern", async () => {
+    zp.saveConfig({ responsesModels: [], cacheMs: 0 })
+    const id = "fresh-responses-model-free"
+    globalThis.fetch = routeFetch([
+      ["/models", jsonResponse({ data: [{ id, recommended_api: "responses", api: { responses: {} } }, { id: "fresh-chat-free", recommended_api: "chat-completions" }] })],
+    ])
+    await zp.fetchModels()
+    assert.equal(zp.modelFormat(id), "responses", "recommended_api drives the endpoint family")
+    assert.equal(zp.modelFormat("fresh-chat-free"), "chat")
   })
 
   test("chat messages become Responses input items", () => {
@@ -3007,7 +3073,7 @@ describe("Anthropic Messages API layer", () => {
 describe("opencode tool bridge", () => {
   // The model prefers opencode's lowercase tool names, so calls are renamed on
   // the way back to whatever the caller actually offered.
-  test("agent-tools.json is a valid manifest of mapped tools", () => {
+  test("agent-tools.json is a valid manifest and the proxy sends the whole thing", () => {
     const parsed = JSON.parse(fs.readFileSync(new URL("../agent-tools.json", import.meta.url), "utf8"))
     // The loader accepts a bare array (the v2 capture shape) or {"tools":[…]}.
     const tools = Array.isArray(parsed) ? parsed : parsed.tools
@@ -3015,6 +3081,12 @@ describe("opencode tool bridge", () => {
     for (const t of tools) {
       assert.equal(t.type, "function")
       assert.ok(t.function.name)
+    }
+    // No filtering to only caller-mappable tools: the gate expects opencode's
+    // whole manifest (including question/subagent/execute on v2.6.4).
+    assert.equal(zp.loadAgentTools().length, tools.length, "every manifest tool is forwarded")
+    for (const name of ["question", "subagent", "execute", "read", "shell"]) {
+      assert.ok(zp.loadAgentTools().some((t) => t.function.name === name), `manifest carries ${name}`)
     }
   })
 

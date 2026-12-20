@@ -65,7 +65,7 @@ if [ -n "$LOCAL_SRC" ]; then
   # collide with the zen-proxy launcher this script installs.
   find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name zen-proxy.json -exec rm -rf {} + 2>/dev/null || true
   ( cd "$LOCAL_SRC" && tar -cf - \
-      --exclude=./.git --exclude=./node_modules --exclude=./.mimocode \
+      --exclude=./.git --exclude=./node_modules --exclude=./.mimocode --exclude=./.zen-proxy-cache \
       --exclude=./zen-proxy --exclude=./zen-proxy.json . ) \
     | ( cd "$INSTALL_DIR" && tar -xf - )
   rm -f "$INSTALL_DIR/zen-proxy.json.tmp"

@@ -1,15 +1,103 @@
 #!/usr/bin/env node
 import http from "node:http"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
+import { execFile, execFileSync } from "node:child_process"
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto"
 import { fileURLToPath } from "node:url"
+
+// Local OpenCode discovery. The capture/refresh module under scripts/ is
+// loaded lazily (auto-capture is optional); these helpers keep startup and the
+// offline UA fallback working even if only zen-proxy.mjs was copied.
+function findLocalOpencodeBinary() {
+  const explicit = ENV.ZEN_OPENCODE_BIN ?? ENV.OPENCODE_BIN
+  if (explicit) {
+    if (path.isAbsolute(explicit) || explicit.includes(path.sep)) {
+      try {
+        fs.accessSync(explicit, fs.constants.X_OK)
+        return explicit
+      } catch {
+        return null
+      }
+    }
+    return explicit
+  }
+  const names = process.platform === "win32" ? ["opencode.exe", "opencode.cmd", "opencode"] : ["opencode"]
+  const dirs = String(ENV.PATH ?? "").split(path.delimiter).filter(Boolean)
+  dirs.push(path.join(os.homedir(), ".opencode", "bin"), path.join(os.homedir(), ".local", "bin"))
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name)
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK)
+        return candidate
+      } catch {}
+    }
+  }
+  return null
+}
+function parseLocalOpencodeVersion(text) {
+  const m = String(text ?? "").match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)
+  return m ? m[1] : ""
+}
+function readLocalOpencodeVersionSync(bin = findLocalOpencodeBinary()) {
+  if (!bin) return ""
+  try {
+    const out = execFileSync(bin, ["--version"], {
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(bin),
+    })
+    return parseLocalOpencodeVersion(out)
+  } catch {
+    return ""
+  }
+}
+function readLocalOpencodeVersion(bin = findLocalOpencodeBinary()) {
+  if (!bin) return Promise.resolve("")
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      ["--version"],
+      {
+        encoding: "utf8",
+        timeout: 3000,
+        windowsHide: true,
+        shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(bin),
+      },
+      (err, stdout) => resolve(err ? "" : parseLocalOpencodeVersion(stdout)),
+    )
+  })
+}
+let captureModulePromise = null
+function loadCaptureModule() {
+  if (!captureModulePromise) {
+    captureModulePromise = import(new URL("./scripts/capture-opencode.mjs", import.meta.url).href).catch((err) => {
+      captureModulePromise = null
+      throw err
+    })
+  }
+  return captureModulePromise
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 const CONFIG_PATH = process.env.ZEN_PROXY_CONFIG || path.join(__dirname, "zen-proxy.json")
 const UI_PATH = path.join(__dirname, "public", "index.html")
 const ENV = process.env
+
+// Shipped OpenCode captures plus the per-install cache that auto-refresh writes
+// when the locally installed OpenCode moves to a new version.
+const SHIPPED_TOOLS_PATH = path.join(__dirname, "agent-tools.json")
+const SHIPPED_PREAMBLE_PATH = path.join(__dirname, "agent-preamble.txt")
+const SHIPPED_CAPTURE_PATH = path.join(__dirname, "agent-capture.json")
+const CACHE_DIR = process.env.ZEN_PROXY_CACHE_DIR || path.join(path.dirname(CONFIG_PATH), ".zen-proxy-cache")
+const CACHED_TOOLS_PATH = path.join(CACHE_DIR, "agent-tools.json")
+const CACHED_PREAMBLE_PATH = path.join(CACHE_DIR, "agent-preamble.txt")
+const CACHED_CAPTURE_PATH = path.join(CACHE_DIR, "capture.json")
 
 // Model ids only ever travel inside JSON bodies, never a URL or a path, so the
 // guarantee here is narrow but real: whitespace, quotes, backslashes and shell
@@ -94,7 +182,29 @@ function loadShippedModels() {
 // back we rename them to the caller's equivalents and rename their arguments. We
 // only offer an opencode tool when the caller actually has the counterpart, so
 // the model can never pick a tool the caller is unable to run.
-const AGENT_TOOLS_PATH = process.env.ZEN_PROXY_AGENT_TOOLS || path.join(__dirname, "agent-tools.json")
+function artifactPath(envVar, cachedPath, shippedPath) {
+  const explicit = process.env[envVar]
+  if (explicit) return explicit
+  try {
+    if (fs.existsSync(cachedPath)) return cachedPath
+  } catch {}
+  return shippedPath
+}
+function agentToolsPath() {
+  return artifactPath("ZEN_PROXY_AGENT_TOOLS", CACHED_TOOLS_PATH, SHIPPED_TOOLS_PATH)
+}
+function agentPreamblePath() {
+  return artifactPath("ZEN_PROXY_AGENT_PREAMBLE", CACHED_PREAMBLE_PATH, SHIPPED_PREAMBLE_PATH)
+}
+function readCaptureMeta() {
+  for (const metaPath of [CACHED_CAPTURE_PATH, SHIPPED_CAPTURE_PATH]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, "utf8"))
+      if (parsed && typeof parsed.version === "string" && parsed.version) return { ...parsed, path: metaPath }
+    } catch {}
+  }
+  return null
+}
 const AGENT_TOOL_MAP = {
   read: { name: "Read", args: { filePath: "file_path" } },
   edit: { name: "Edit", args: { filePath: "file_path", oldString: "old_string", newString: "new_string", replaceAll: "replace_all" } },
@@ -112,22 +222,22 @@ function loadAgentTools() {
   if (agentToolsCache) return agentToolsCache
   agentToolsCache = []
   try {
-    const parsed = JSON.parse(fs.readFileSync(AGENT_TOOLS_PATH, "utf8"))
+    const parsed = JSON.parse(fs.readFileSync(agentToolsPath(), "utf8"))
     // Accept both the wrapped {"tools":[…]} and a bare array capture.
     const tools = Array.isArray(parsed?.tools) ? parsed.tools : Array.isArray(parsed) ? parsed : []
-    // chatToolsToResponses() drops tools without type, which would make the
-    // bridge tool unconvertible and kill the process mid-request.
-    agentToolsCache = tools.filter((t) => t?.type === "function" && t?.function?.name && AGENT_TOOL_MAP[t.function.name])
+    // The gate checks opencode's whole manifest, so every valid function
+    // definition from the capture rides — not only the six with caller mappings.
+    // chatToolsToResponses() drops tools without type, so keep the type check.
+    agentToolsCache = tools.filter((t) => t?.type === "function" && typeof t?.function?.name === "string" && t.function.name)
   } catch {}
   return agentToolsCache
 }
 
 // The gate takes requests that carry opencode's manifest; callers with none of
 // their own — a plain chat, an auto-compaction — still need it attached. The
-// manifest is the v2 upload (6 caller-mappable tools: read/edit/glob/grep/
-// shell/write; measured 200 against the live gateway with the preamble). The
-// model prefers opencode's names, so the relay layers rename manifest calls to
-// the caller's equivalents; un-mappable ones (question, subagent, …) never ride.
+// manifest is the real capture from the CLI (all tools, including question /
+// subagent / execute that have no caller counterpart). The reply layers filter
+// back down to calls this caller can actually run.
 function gateBridgeTools() {
   return config.agentTools ? loadAgentTools() : []
 }
@@ -136,7 +246,7 @@ function gateBridgeTools() {
 function agentToolsFor(callerToolNames) {
   if (!config.agentTools) return []
   const wanted = callerToolNames instanceof Set ? callerToolNames : new Set(callerToolNames ?? [])
-  return loadAgentTools().filter((t) => wanted.has(AGENT_TOOL_MAP[t.function.name].name))
+  return loadAgentTools().filter((t) => wanted.has(AGENT_TOOL_MAP[t.function.name]?.name ?? t.function.name))
 }
 
 // The manifest rides on every request (the v2 gate refuses anything less), so
@@ -190,13 +300,12 @@ function pinnedToolName(toolChoice) {
 //   "" / "auto" — the built-in preamble (default; the shipped file)
 //   "off"/"none" — no preamble (BYOK use, or when the wire is different)
 //   anything else — used verbatim as the preamble
-const AGENT_PREAMBLE_PATH = process.env.ZEN_PROXY_AGENT_PREAMBLE || path.join(__dirname, "agent-preamble.txt")
 const PREAMBLE_MARKER = "You are an AI agent running in OpenCode"
 let agentPreambleCache = null
 function builtInPreamble() {
   if (agentPreambleCache === null) {
     try {
-      agentPreambleCache = fs.readFileSync(AGENT_PREAMBLE_PATH, "utf8")
+      agentPreambleCache = fs.readFileSync(agentPreamblePath(), "utf8")
     } catch {
       agentPreambleCache = ""
     }
@@ -293,13 +402,51 @@ function envNum(name, dflt) {
   return Number.isFinite(n) ? n : dflt
 }
 
+// OpenCode's UA is built from the client's build identity:
+// `opencode/<channel>/<version>/<name>` (App.useragent in the opencode source).
+// Nothing is frozen in code: an empty or opencode-shaped UA is auto-managed and
+// follows the latest release from the `@opencode/cli` registry entry (falling
+// back to the locally installed binary's version when offline).
+const uaAutoState = { at: 0, version: "" }
+const MANAGED_OPENCODE_UA = /^opencode\/(?:latest\/)?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?:\/[A-Za-z0-9_.-]+)?$/
+function isManagedOpencodeUa(ua) {
+  const s = String(ua ?? "").trim()
+  return !s || MANAGED_OPENCODE_UA.test(s)
+}
+function versionFromUa(ua) {
+  const m = String(ua ?? "").trim().match(MANAGED_OPENCODE_UA)
+  return m ? m[1] : ""
+}
+function compareVersions(a, b) {
+  const pa = String(a ?? "").split(/[-+]/)[0].split(".").map((n) => Number(n))
+  const pb = String(b ?? "").split(/[-+]/)[0].split(".").map((n) => Number(n))
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = Number.isFinite(pa[i]) ? pa[i] : 0
+    const y = Number.isFinite(pb[i]) ? pb[i] : 0
+    if (x !== y) return x > y ? 1 : -1
+  }
+  return 0
+}
+function formatOpencodeUa(version, clientName = "cli") {
+  const name = String(clientName ?? "").trim() || "cli"
+  return `opencode/latest/${version}/${name}`
+}
+function currentUa() {
+  const ua = String(config.ua ?? "").trim()
+  // A user-supplied non-opencode UA is never overwritten by auto-UA.
+  if (ua && !isManagedOpencodeUa(ua)) return ua
+  const version = versionFromUa(ua) || uaAutoState.version
+  if (version) return formatOpencodeUa(version, config.clientName)
+  return ua || formatOpencodeUa("0.0.0", config.clientName)
+}
+
 const DEFAULT_CONFIG = {
   host: ENV.HOST ?? "127.0.0.1",
   port: envNum("PORT", 8787),
   upstream: normalizeUpstream(ENV.ZEN_URL ?? DEFAULT_UPSTREAM),
-  // The v2 CLI's own wire format (captured from the real client): channel
-  // "latest", artifact "cli", plus the client/project identity headers below.
-  ua: ENV.ZEN_UA ?? "opencode/latest/2.1.4/cli",
+  // Empty = auto-managed (see currentUa): the UA tracks opencode's released
+  // version and is never pinned to a stale literal.
+  ua: ENV.ZEN_UA ?? "",
   // "cli" mirrors x-opencode-client the real CLI sends.
   clientName: ENV.ZEN_CLIENT ?? "cli",
   // Stable per-install project identity (sha1 of "directory:<cwd>"), the same
@@ -329,10 +476,10 @@ const DEFAULT_CONFIG = {
   // Append opencode's own tools to Anthropic /v1/messages requests so the free
   // tier accepts them. Calls to them are renamed back to the caller's tools.
   agentTools: ENV.AGENT_TOOLS !== "0",
-  // opencode Zen serves each model on a specific endpoint family
-  // (chat/completions | responses | messages). Patterns may end in `*`.
-  // Source of truth: https://opencode.ai/docs/zen
-  responsesModels: envJson("RESPONSES_MODELS", ["gpt-5*", "gpt-6*", "grok-*", "muse-spark-*"]),
+  // Model endpoint family: the primary source is the upstream `/models`
+  // metadata (`recommended_api`); these patterns are the offline fallback for
+  // when that metadata has not been fetched yet.
+  responsesModels: envJson("RESPONSES_MODELS", ["gpt-5*", "gpt-6*", "grok-*", "muse-spark-*", "muse-ember-*", "subq-*"]),
   maxBodyBytes: envNum("MAX_BODY_BYTES", MAX_BODY),
   // How many extra attempts a request gets against the *same* model when it
   // fails transiently (429/5xx/network) before the fallback chain moves on.
@@ -370,6 +517,24 @@ function loadConfig() {
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"))
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("config file must hold a JSON object")
     const merged = { ...DEFAULT_CONFIG, ...raw }
+    // Older builds wrote a frozen UA into zen-proxy.json. When the saved UA is
+    // opencode-shaped (or absent) the locally installed CLI's version is the
+    // freshest truth available synchronously; the periodic auto-UA refresh then
+    // follows the published release.
+    if (!ENV.ZEN_UA && isManagedOpencodeUa(merged.ua)) {
+      const savedVersion = versionFromUa(merged.ua)
+      try {
+        const bin = findLocalOpencodeBinary()
+        const localVersion = bin ? readLocalOpencodeVersionSync(bin) : ""
+        if (localVersion && (!savedVersion || compareVersions(localVersion, savedVersion) > 0)) {
+          const nextUa = formatOpencodeUa(localVersion, merged.clientName)
+          if (nextUa !== raw.ua) {
+            merged.ua = nextUa
+            try { writeConfigFile({ ...raw, ua: nextUa }) } catch {}
+          }
+        }
+      } catch {}
+    }
     // A config file that predates the models.json catalog still holds a list
     // written by an older build. Those are only ever subsets of what we shipped
     // (the runtime sync used to prune dead entries and save the result), so
@@ -411,7 +576,15 @@ function loadConfig() {
       console.error(`zen-proxy: cannot read ${CONFIG_PATH}: ${err.message}`)
       console.error("zen-proxy: running on defaults; fix or delete the file to silence this")
     }
-    return { ...DEFAULT_CONFIG, fallbackModels: loadShippedModels() }
+    const merged = { ...DEFAULT_CONFIG, fallbackModels: loadShippedModels() }
+    if (!ENV.ZEN_UA && isManagedOpencodeUa(merged.ua)) {
+      try {
+        const bin = findLocalOpencodeBinary()
+        const localVersion = bin ? readLocalOpencodeVersionSync(bin) : ""
+        if (localVersion) merged.ua = formatOpencodeUa(localVersion, merged.clientName)
+      } catch {}
+    }
+    return merged
   }
 }
 
@@ -662,11 +835,32 @@ function exhaustedFreeVerdict(status, body) {
 }
 
 // ---- endpoint family resolution -------------------------------------------
-// Zen serves each model on one endpoint family. We translate to/from the
-// Responses API ourselves instead of pattern-matching a single vendor in code,
-// so new models work by adding a pattern to `responsesModels` in config.
+// The upstream `/models` catalog carries per-model routing metadata
+// (`recommended_api`, plus the `api` map): responses-family models are marked
+// `responses`, the rest `chat-completions`. Tracking that map means new models
+// route correctly without a proxy release;
+// `responsesModels` patterns remain the offline fallback until the catalog is
+// fetched.
+const modelApiById = new Map()
+function recordModelApis(models) {
+  if (!Array.isArray(models)) return
+  for (const m of models) {
+    if (!m || typeof m !== "object" || typeof m.id !== "string") continue
+    const recommended = typeof m.recommended_api === "string" ? m.recommended_api : ""
+    if (recommended === "responses") modelApiById.set(m.id, "responses")
+    else if (recommended === "chat-completions") modelApiById.set(m.id, "chat")
+    else if (recommended === "systemone") modelApiById.delete(m.id)
+    else if (m.api && typeof m.api === "object") {
+      const keys = Object.keys(m.api)
+      if (keys.includes("responses") && !keys.includes("chat-completions")) modelApiById.set(m.id, "responses")
+      else if (keys.includes("chat-completions")) modelApiById.set(m.id, "chat")
+    }
+  }
+}
 function modelFormat(id) {
   const s = String(id ?? "")
+  const known = modelApiById.get(s)
+  if (known) return known
   for (const p of config.responsesModels ?? []) {
     if (typeof p !== "string" || !p) continue
     if (p.endsWith("*") ? s.startsWith(p.slice(0, -1)) : s === p) return "responses"
@@ -1377,7 +1571,7 @@ function ipOmit(ip) {
 }
 
 // The CLI's trace root is stable per process; spans change per request. Both
-// formats below follow W3C propagation exactly as captured from v2.1.4.
+// formats below follow W3C propagation exactly as captured from the CLI.
 const traceRoot = randomBytes(16).toString("hex")
 function traceHeaders() {
   // b3: <traceId>-<spanId>-1-<parentId 16 random>
@@ -1400,11 +1594,14 @@ function projectHash() {
 }
 
 function zenHeaders(req, auth) {
+  // Exact OpenCode CLI request header field set (captured from the running
+  // binary): Bun sends `accept: */*`, the CLI sends its build-derived UA and
+  // the full identity pair below.
   const headers = {
     "content-type": "application/json",
-    accept: "application/json, text/event-stream",
+    accept: "*/*",
     authorization: auth,
-    "user-agent": config.ua,
+    "user-agent": currentUa(),
   }
   const identity = identityFor(req)
   // Send both session headers whenever we are allowed to supply one. A client
@@ -2921,9 +3118,9 @@ async function probeModel(id, auth) {
   const session = config.injectSession ? identity.session : undefined
   const headers = {
     "content-type": "application/json",
-    accept: "application/json, text/event-stream",
+    accept: "*/*",
     authorization: auth,
-    "user-agent": config.ua,
+    "user-agent": currentUa(),
     // v2 wire parity — the gate reads more than the session pair.
     "x-opencode-client": config.clientName,
     "x-opencode-project": identity.project,
@@ -3432,12 +3629,13 @@ async function fetchModels() {
   modelsFetching = (async () => {
     try {
       const res = await fetch(`${MODEL_LIST_BASE}/models`, {
-        headers: { "user-agent": config.ua },
+        headers: { "user-agent": currentUa() },
         signal: AbortSignal.timeout(15_000),
       })
       if (res.ok) {
         const parsed = await res.json()
         const upstreamModels = parsed.data ?? []
+        recordModelApis(upstreamModels)
         const allowed = ALLOWED()
         const dead = new Set(syncState.dead)
         let free
@@ -3470,12 +3668,14 @@ async function syncModels() {
   const start = Date.now()
   try {
     const res = await fetch(`${MODEL_LIST_BASE}/models`, {
-      headers: { "user-agent": config.ua },
+      headers: { "user-agent": currentUa() },
       signal: AbortSignal.timeout(15_000),
     })
     if (!res.ok) throw new Error(`upstream /models → ${res.status}`)
     const parsed = await res.json()
-    const upstreamIds = new Set((parsed.data ?? []).map((m) => m.id))
+    const upstreamData = Array.isArray(parsed.data) ? parsed.data : []
+    recordModelApis(upstreamData)
+    const upstreamIds = new Set(upstreamData.map((m) => m?.id))
     const isFree = (id) => VALID_MODEL_ID.test(id) && !NOT_CHAT_SERVABLE.some((re) => re.test(id))
     const current = [...config.fallbackModels].filter(isFree)
     // Everything the upstream currently offers for free. The user's list is
@@ -3662,36 +3862,103 @@ function scheduleSync() {
   if (syncTimer.unref) syncTimer.unref()
 }
 
-// Auto-UA: opencode ships new versions regularly; keeping the injected
-// `opencode/<version>` User-Agent current future-proofs the free-tier unlock.
-const uaAutoState = { at: 0, version: "" }
+// Auto-UA: the v2 CLI's UA is `opencode/latest/<version>/cli`. Prefer the
+// locally installed OpenCode version so the UA matches the harness capture
+// exactly; when no local v2 binary exists, follow the `@opencode/cli` package
+// (not the retired 1.x `opencode-ai` line). Any managed opencode-shaped UA —
+// including old frozen literals — is updated; a custom UA is never overwritten.
+async function latestOpencodeVersion() {
+  try {
+    const bin = findLocalOpencodeBinary()
+    if (bin) {
+      const v = await readLocalOpencodeVersion(bin)
+      if (/^\d+\.\d+\.\d+/.test(v) && Number(v.split(".")[0]) >= 2) return v
+    }
+  } catch {}
+  try {
+    const res = await fetch("https://registry.npmjs.org/@opencode%2Fcli/latest", {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (res.ok) {
+      const data = await res.json()
+      const v = String(data?.version ?? "")
+      if (/^\d+\.\d+\.\d+/.test(v)) return v
+    }
+  } catch {}
+  return ""
+}
+
 async function refreshUA(force = false) {
   if (!config.autoUA) return ""
   const now = Date.now()
   if (!force && uaAutoState.at && now - uaAutoState.at < config.uaRefreshMs) return uaAutoState.version
   uaAutoState.at = now
-  try {
-    const res = await fetch("https://registry.npmjs.org/opencode-ai/latest", {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(10_000),
-    })
-    if (!res.ok) return uaAutoState.version
-    const data = await res.json()
-    const v = String(data?.version ?? "")
-    if (!/^\d+\.\d+\.\d+/.test(v)) return uaAutoState.version
-    uaAutoState.version = v
-    // The v2 CLI advertises `opencode/latest/<version>/cli`; npm only publishes
-    // the 1.x line, so it cannot bump a v2-style UA. Leave those installs alone.
-    const next = `opencode/latest/${v}/cli`
-    const v2Style = /^opencode\/latest\//.test(config.ua)
-    if (!v2Style && next !== config.ua && /^opencode\/\d+\.\d+\.\d+/.test(config.ua)) {
-      log(`auto-UA: opencode ${v} released — updating User-Agent`)
+  const v = await latestOpencodeVersion()
+  if (!v) return uaAutoState.version
+  uaAutoState.version = v
+  if (isManagedOpencodeUa(config.ua)) {
+    const next = formatOpencodeUa(v, config.clientName)
+    const current = String(config.ua ?? "").trim()
+    if (current !== next) {
+      log(`auto-UA: opencode ${v} — updating User-Agent`)
       try { saveConfig({ ua: next }) } catch {}
     }
-    return v
-  } catch {
-    return uaAutoState.version
   }
+  return v
+}
+
+// Auto-capture: when the locally installed opencode is a different version
+// than the shipped/cached harness snapshot, run it once against a loopback mock
+// and refresh agent-preamble.txt + agent-tools.json in the per-install cache.
+// No-op when opencode is absent or already matches; never blocks startup.
+let opencodeRefreshInFlight = null
+async function refreshOpencodeArtifacts(force = false) {
+  if (opencodeRefreshInFlight) return opencodeRefreshInFlight
+  opencodeRefreshInFlight = (async () => {
+    try {
+      const bin = findLocalOpencodeBinary()
+      if (!bin) return false
+      const version = await readLocalOpencodeVersion(bin)
+      if (!version) return false
+      const meta = readCaptureMeta()
+      if (!force && meta?.version === version) return false
+      log(`auto-opencode: local opencode ${version} differs from captured ${meta?.version ?? "none"} — capturing harness…`)
+      const { captureOpencodeArtifacts } = await loadCaptureModule()
+      const captured = await captureOpencodeArtifacts({ bin, version })
+      if (
+        !captured ||
+        typeof captured.preamble !== "string" ||
+        !captured.preamble.startsWith(PREAMBLE_MARKER) ||
+        !Array.isArray(captured.tools) ||
+        captured.tools.length === 0
+      ) {
+        throw new Error("captured request was incomplete")
+      }
+      fs.mkdirSync(CACHE_DIR, { recursive: true })
+      const writeAtomic = (file, data) => {
+        const tmp = `${file}.tmp`
+        fs.writeFileSync(tmp, data)
+        fs.renameSync(tmp, file)
+      }
+      writeAtomic(CACHED_PREAMBLE_PATH, captured.preamble)
+      writeAtomic(CACHED_TOOLS_PATH, JSON.stringify(captured.tools, null, 2) + "\n")
+      writeAtomic(
+        CACHED_CAPTURE_PATH,
+        JSON.stringify({ version: captured.version || version, capturedAt: new Date().toISOString() }, null, 2) + "\n",
+      )
+      agentPreambleCache = null
+      agentToolsCache = null
+      log(`auto-opencode: captured harness from opencode v${captured.version || version} (${captured.tools.length} tools)`)
+      return true
+    } catch (err) {
+      log(`auto-opencode: capture skipped — ${err?.message?.split("\n")[0] ?? err}`)
+      return false
+    } finally {
+      opencodeRefreshInFlight = null
+    }
+  })()
+  return opencodeRefreshInFlight
 }
 
 let uaTimer = null
@@ -3700,6 +3967,7 @@ function scheduleUA() {
   if (!config.autoUA || config.uaRefreshMs <= 0) return
   uaTimer = setTimeout(async () => {
     await refreshUA()
+    await refreshOpencodeArtifacts()
     scheduleUA()
   }, config.uaRefreshMs)
   if (uaTimer.unref) uaTimer.unref()
@@ -3876,7 +4144,7 @@ async function handleStatus(req, res) {
     uptime: Math.floor(process.uptime()),
     upstreamOk: cache.ok,
     upstream: config.upstream,
-    ua: config.ua,
+    ua: currentUa(),
     uaAutoVersion: uaAutoState.version,
     defaultModel: config.defaultModel,
     effectiveDefault: effectiveDefault(),
@@ -3935,9 +4203,9 @@ async function handleTest(req, res) {
       headers: (() => {
         const h = {
           "content-type": "application/json",
-          accept: "application/json, text/event-stream",
+          accept: "*/*",
           authorization: auth,
-          "user-agent": config.ua,
+          "user-agent": currentUa(),
         }
         const identity = identityFor(req)
         // Same identity pair the request path sends, so TEST reports what a
@@ -3949,6 +4217,7 @@ async function handleTest(req, res) {
         }
         h["x-opencode-client"] = config.clientName
         h["x-opencode-project"] = identity.project
+        if (config.tracing) for (const [name, value] of Object.entries(traceHeaders())) h[name] = value
         // clientIp(), not the raw socket: behind a reverse proxy the socket is
         // the proxy's and TEST used to report a different caller IP than the
         // request path reported for the same client (and, with trustForwarded
@@ -4166,7 +4435,7 @@ server.on("error", (err) => {
 if (isMain) {
   server.listen(config.port, config.host, () => {
     log(`zen-proxy listening on http://${config.host}:${config.port}`)
-    log(`upstream ${config.upstream}  UA ${config.ua}  default ${config.defaultModel || "(auto)"}`)
+    log(`upstream ${config.upstream}  UA ${currentUa()}  default ${config.defaultModel || "(auto)"}`)
     log(`config file: ${CONFIG_PATH}  UI: /`)
     // The free-tier gate fingerprints the TLS/HTTP stack; since the v2 gateway
     // this is load-bearing, not cosmetic — an identical request that streams
@@ -4196,6 +4465,7 @@ if (isMain) {
     if (config.autoUA) {
       log("auto-UA enabled — checking for new opencode releases…")
       refreshUA()
+      refreshOpencodeArtifacts()
     }
     if (config.autoSync) {
       log(`auto-sync enabled (every ${Math.round(config.autoSyncIntervalMs / 60000)} min) — probing free models…`)
@@ -4267,6 +4537,8 @@ export {
   syncModels,
   scheduleSync,
   refreshUA,
+  refreshOpencodeArtifacts,
+  currentUa,
   scheduleUA,
   parseRetryAfter,
   retryableUpstream,

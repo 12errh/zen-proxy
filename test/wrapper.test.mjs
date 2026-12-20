@@ -29,6 +29,10 @@ function stage(port, { fakeClaude = true } = {}) {
   fs.copyFileSync(path.join(REPO, "zen-proxy.mjs"), path.join(dir, "zen-proxy.mjs"))
   fs.copyFileSync(path.join(REPO, "models.json"), path.join(dir, "models.json"))
   fs.copyFileSync(path.join(REPO, "agent-tools.json"), path.join(dir, "agent-tools.json"))
+  fs.copyFileSync(path.join(REPO, "agent-preamble.txt"), path.join(dir, "agent-preamble.txt"))
+  fs.copyFileSync(path.join(REPO, "agent-capture.json"), path.join(dir, "agent-capture.json"))
+  fs.mkdirSync(path.join(dir, "scripts"), { recursive: true })
+  fs.copyFileSync(path.join(REPO, "scripts", "capture-opencode.mjs"), path.join(dir, "scripts", "capture-opencode.mjs"))
   fs.writeFileSync(path.join(dir, "zen-proxy.json"), JSON.stringify({ port }))
   fs.chmodSync(path.join(dir, "bin", "claude-zen"), 0o755)
 
